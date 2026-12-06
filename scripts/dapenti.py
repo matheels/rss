@@ -3,12 +3,12 @@
 
 The site's own RSS (https://www.dapenti.com/blog/rss2.asp) stopped updating
 around 2026-11-29 while the homepage keeps publishing. This script scrapes
-the homepage and emits a standards-compliant RSS 2.0 feed.
+the homepage, enriches the newest items with the article body, and emits a
+standards-compliant RSS 2.0 feed.
 
-Item dates are derived from:
-  1. a date embedded in the title (e.g. 【喷嚏图卦20261206】), or
-  2. anchors taken from the site's stale RSS files (article id -> pubDate),
-     interpolated by article id so older items keep sensible dates.
+Dates: taken from the article page ("发布于 YYYY-M-D H:MM:SS") when available,
+falling back to a date embedded in the title or to anchors harvested from the
+site's stale RSS files (interpolated by article id).
 
 Output: public/dapenti/feed.xml (relative to the repository root).
 """
@@ -18,16 +18,14 @@ import html
 import os
 import re
 import sys
+import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 
 SITE = "https://www.dapenti.com"
 INDEX_URL = SITE + "/blog/index.asp"
-RSS_URLS = [
-    SITE + "/blog/rss2.asp",
-    SITE + "/blog/rss2.asp?name=xilei",
-]
+RSS_URLS = [SITE + "/blog/rss2.asp", SITE + "/blog/rss2.asp?name=xilei"]
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "public", "dapenti", "feed.xml")
 SELF_URL = "https://matheels.github.io/rss/dapenti/feed.xml"
 
@@ -36,14 +34,16 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 ITEM_RE = re.compile(r"<a href=more\.asp\?name=([A-Za-z0-9_]+)&id=(\d+) title='([^']*)'")
 DATE_RE = re.compile(r"(20\d{2})(\d{2})(\d{2})")
-ITEM_LINK_RE = re.compile(r"<link>(?:<!\[CDATA\[)?([^<]*(?:more\.asp|\?name=)[^<]*?)(?:\]\]>)?</link>")
 ID_IN_LINK_RE = re.compile(r"[?&](?:amp;)?id=(\d+)")
 PUBDATE_RE = re.compile(r"<pubDate>(?:<!\[CDATA\[)?([^<]*?)(?:\]\]>)?</pubDate>")
-LIMIT = 50
+ARTICLE_DATE_RE = re.compile(r"发布于\s*(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})")
+
+LIMIT = 50          # items in the feed
+FULLTEXT_LIMIT = 20  # newest N items get the article body
 TZ = timezone(timedelta(hours=8))
 
 
-def fetch(url, referer=None):
+def fetch(url, referer=None, timeout=30):
     headers = {
         "User-Agent": UA,
         "Accept-Language": "zh-CN,zh;q=0.9",
@@ -52,7 +52,7 @@ def fetch(url, referer=None):
     if referer:
         headers["Referer"] = referer
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
     for enc in ("gbk", "gb18030", "utf-8"):
         try:
@@ -62,7 +62,7 @@ def fetch(url, referer=None):
     return raw.decode("gb18030", "ignore")
 
 
-def parse_date(text):
+def parse_rss_date(text):
     text = text.strip()
     try:
         dt = email.utils.parsedate_to_datetime(text)
@@ -108,22 +108,20 @@ def parse_index(text):
 
 
 def collect_anchors():
-    """article id -> datetime, harvested from the site's (stale) RSS files."""
     anchors = {}
     for url in RSS_URLS:
         try:
-            text = fetch(url, referer=INDEX_URL)
+            text = fetch(url, referer=INDEX_URL, timeout=20)
         except Exception as exc:  # noqa: BLE001 - anchors are best effort
-            print(f"WARN: cannot fetch anchor source {url}: {exc}", file=sys.stderr)
+            print(f"WARN: anchor source failed {url}: {exc}", file=sys.stderr)
             continue
-        chunk = text
-        for block in re.findall(r"<item\b.*?</item>", chunk, re.S):
-            link_m = ITEM_LINK_RE.search(block)
+        for block in re.findall(r"<item\b.*?</item>", text, re.S):
+            link_m = re.search(r"<link>(?:<!\[CDATA\[)?([^<]+?)(?:\]\]>)?</link>", block)
             date_m = PUBDATE_RE.search(block)
             if not (link_m and date_m):
                 continue
             id_m = ID_IN_LINK_RE.search(html.unescape(link_m.group(1)))
-            dt = parse_date(date_m.group(1))
+            dt = parse_rss_date(date_m.group(1))
             if id_m and dt:
                 anchors.setdefault(int(id_m.group(1)), dt)
     return anchors
@@ -147,8 +145,7 @@ def build_date_resolver(anchors):
             return tdt
         if not items:
             return None
-        lo = None
-        hi = None
+        lo = hi = None
         for aid, adt in items:
             if aid <= iid:
                 lo = (aid, adt)
@@ -165,6 +162,97 @@ def build_date_resolver(anchors):
     return resolve
 
 
+def extract_article(page):
+    """Return (datetime|None, sanitized_html|None) for an article page."""
+    # main column of the old oblog layout
+    m = re.search(r'<td[^>]*class="oblog_t_2"[^>]*>', page)
+    if not m:
+        return None, None
+    start = m.end()
+    depth = 1
+    pos = start
+    token = re.compile(r"</?td\b", re.I)
+    while depth > 0:
+        t = token.search(page, pos)
+        if not t:
+            return None, None
+        depth += -1 if page[t.start():t.start() + 3].lower() == "</t" else 1
+        pos = t.end()
+    inner = page[start:pos]
+
+    plain = re.sub(r"<[^>]+>", "", inner)
+    plain = html.unescape(plain)
+    date_m = ARTICLE_DATE_RE.search(plain)
+    dt = None
+    if date_m:
+        y, mo, d, hh, mm, ss = (int(x) for x in date_m.groups())
+        try:
+            dt = datetime(y, mo, d, hh, mm, ss, tzinfo=TZ)
+        except ValueError:
+            dt = None
+
+    # cut the title/author header: keep text after the publish date line
+    body = inner
+    if date_m:
+        cut = re.search(r"发布于[^<]*", body)
+        if cut:
+            body = body[cut.end():]
+
+    body = re.sub(r"(?is)<(script|style|noscript|iframe)\b.*?</\1>", "", body)
+    body = re.sub(r"(?is)<!--.*?-->", "", body)
+    # keep only paragraphs, breaks and images
+    body = re.sub(r"(?is)<(?!/?(?:p|br|img)\b)[^>]+>", "", body)
+    body = re.sub(r"(?is)<(?:p|br|img)\b[^>]*>", lambda mm: _keep_tag(mm.group(0), page), body)
+    body = body.replace("&nbsp;", " ")
+    body = re.sub(r"[ \t]+", " ", body)
+    body = re.sub(r"<p>\s*</p>", "", body)
+    body = re.sub(r"\s*\n\s*", " ", body).strip()
+    text_len = len(re.sub(r"<[^>]+>", "", body).strip())
+    img_count = body.count("<img")
+    if text_len < 40 and img_count == 0:
+        return dt, None
+    if len(body) > 60000:
+        body = body[:60000]
+    return dt, body
+
+
+def _keep_tag(tag, page):
+    low = tag.lower()
+    if low.startswith("</p"):
+        return "</p>"
+    if low.startswith("<img"):
+        src = re.search(r'src\s*=\s*["\']?([^"\'\s>]+)', tag, re.I)
+        if not src:
+            return ""
+        url = src.group(1)
+        if url.startswith("//"):
+            url = "https:" + url
+        elif url.startswith("/"):
+            url = SITE + url
+        elif not url.lower().startswith(("http://", "https://", "data:")):
+            url = SITE + "/blog/" + url
+        return f'<img src="{html.escape(url, quote=True)}" />'
+    if low.startswith("<br"):
+        return "<br/>"
+    return "<p>"
+
+
+def enrich(items):
+    for idx, it in enumerate(items[:FULLTEXT_LIMIT]):
+        try:
+            page = fetch(it["link"], referer=INDEX_URL, timeout=20)
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARN: article fetch failed {it['link']}: {exc}", file=sys.stderr)
+            continue
+        dt, body = extract_article(page)
+        if dt is not None:
+            it["date"] = dt
+        if body:
+            it["html"] = body
+        time.sleep(0.3)
+    return items
+
+
 def build_rss(items, resolve):
     now = datetime.now(TZ)
     out = [
@@ -179,10 +267,8 @@ def build_rss(items, resolve):
         f'<atom:link href="{SELF_URL}" rel="self" type="application/rss+xml"/>',
     ]
     for rank, it in enumerate(items[:LIMIT]):
-        dt = resolve(it["id"], it["title"])
+        dt = it.get("date") or resolve(it["id"], it["title"])
         if dt is None or dt > now:
-            # no reliable date (or extrapolated into the future): keep the
-            # timeline ordered without pretending old posts are brand new
             dt = now - timedelta(minutes=5 * rank)
         out.append("<item>")
         out.append(f"<title>{html.escape(it['title'])}</title>")
@@ -190,6 +276,8 @@ def build_rss(items, resolve):
         out.append(f'<guid isPermaLink="true">{html.escape(it["link"])}</guid>')
         out.append(f"<pubDate>{format_datetime(dt)}</pubDate>")
         out.append(f"<category>{html.escape(it['name'])}</category>")
+        if it.get("html"):
+            out.append(f"<description><![CDATA[{it['html']}]]></description>")
         out.append("</item>")
     out += ["</channel>", "</rss>", ""]
     return "\n".join(out)
@@ -207,12 +295,14 @@ def main():
         if td is not None:
             anchors.setdefault(int(it["id"]), td)
     resolve = build_date_resolver(anchors)
+    enrich(items)
     xml = build_rss(items, resolve)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         f.write(xml)
-    print(f"OK: wrote {OUT} ({min(len(items), LIMIT)} items, {len(anchors)} anchors, "
-          f"newest id {items[0]['id']})")
+    with_text = sum(1 for it in items[:FULLTEXT_LIMIT] if it.get("html"))
+    print(f"OK: wrote {OUT} ({min(len(items), LIMIT)} items, {with_text} with full text, "
+          f"{len(anchors)} anchors, newest id {items[0]['id']})")
     return 0
 
 
