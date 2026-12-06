@@ -40,6 +40,7 @@ ARTICLE_DATE_RE = re.compile(r"发布于\s*(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2
 
 LIMIT = 50          # items in the feed
 FULLTEXT_LIMIT = 20  # newest N items get the article body
+TITLE_FILTERS = ["图卦"]  # keep only items whose title contains one of these
 TZ = timezone(timedelta(hours=8))
 
 
@@ -259,9 +260,9 @@ def build_rss(items, resolve):
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">',
         "<channel>",
-        "<title>喷嚏网</title>",
+        "<title>喷嚏网 · 喷嚏图卦</title>",
         f"<link>{SITE}/blog/index.asp</link>",
-        "<description>喷嚏网首页（自建 RSS，源站 RSS 已停更）</description>",
+        "<description>喷嚏网「喷嚏图卦」栏目（自建 RSS，源站 RSS 已停更）</description>",
         "<language>zh-cn</language>",
         f"<lastBuildDate>{format_datetime(now)}</lastBuildDate>",
         f'<atom:link href="{SELF_URL}" rel="self" type="application/rss+xml"/>',
@@ -277,7 +278,7 @@ def build_rss(items, resolve):
         out.append(f"<pubDate>{format_datetime(dt)}</pubDate>")
         out.append(f"<category>{html.escape(it['name'])}</category>")
         if it.get("html"):
-            out.append(f"<description><![CDATA[{it['html']}]]></description>")
+            out.append(f"<description>{html.escape(it['html'])}</description>")
         out.append("</item>")
     out += ["</channel>", "</rss>", ""]
     return "\n".join(out)
@@ -285,10 +286,14 @@ def build_rss(items, resolve):
 
 def main():
     index_text = fetch(INDEX_URL, referer=SITE + "/blog/")
-    items = parse_index(index_text)
-    if not items:
+    all_items = parse_index(index_text)
+    if not all_items:
         print("ERROR: no items parsed from index", file=sys.stderr)
         return 1
+    filtered = [it for it in all_items if any(k in it["title"] for k in TITLE_FILTERS)]
+    items = filtered or all_items
+    if not filtered:
+        print("WARN: title filter matched nothing, publishing all items", file=sys.stderr)
     anchors = collect_anchors()
     for it in items:
         td = title_date(it["title"])
