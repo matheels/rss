@@ -18,7 +18,8 @@ SELF = "https://matheels.github.io/rss/daily/feed.xml"
 
 def main():
     now = datetime.now(TZ)
-    guid = "daily-" + now.strftime("%Y-%m-%d")
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    guid = "daily-" + day.strftime("%Y-%m-%d")
     body = "<br/>".join(
         f'<a href="{html.escape(u, quote=True)}">{html.escape(u)}</a>' for u in URLS
     )
@@ -35,7 +36,7 @@ def main():
       <title>每天</title>
       <link>{html.escape(URLS[0])}</link>
       <guid isPermaLink="false">{guid}</guid>
-      <pubDate>{format_datetime(now)}</pubDate>
+      <pubDate>{format_datetime(day)}</pubDate>
       <description><![CDATA[{body}]]></description>
     </item>
   </channel>
